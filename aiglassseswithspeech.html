@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <title>Smart Glasses AI Demo</title>
+
+  <!-- OFFLINE libraries (no internet needed) -->
+  <script src="./libs/tf.min.js"></script>
+  <script src="./libs/teachablemachine-image.min.js"></script>
+
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      text-align: center;
+      margin: 20px;
+    }
+
+    img {
+      border: 2px solid #333;
+      width: 320px;
+      height: auto;
+    }
+
+    #label {
+      font-size: 18px;
+      font-weight: bold;
+      color: #1338BE;
+      margin-top: 14px;
+    }
+
+    #prob {
+      font-size: 18px;
+      font-weight: bold;
+      color: #3CB043;
+      margin-top: 6px;
+    }
+
+    #voiceStatus {
+      font-size: 13px;
+      color: #555;
+      margin-top: 8px;
+    }
+
+    .controls {
+      margin: 12px 0;
+    }
+
+    button {
+      padding: 8px 14px;
+      font-size: 15px;
+      cursor: pointer;
+      margin: 0 4px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>AI Smart Glasses</h1>
+  <h2>By Aarush Peddapati</h2>
+  <h3>Video stream and AI object identification for real-time data collection. Speech synthsis converts text to speech.</h3>
+  <!--<p>When archaeologists are excavating, they don't know details about the artifact until later in the analysis phase. If they wear Rocky Reality, they can have real-time data comparison and can quickly analyze on the spot, which saves time in data collection and analysis.</p>-->
+
+  <div class="controls">
+    <button id="voiceBtn" type="button">Enable Voice</button>
+    <button id="testBtn" type="button">Test Voice</button>
+    <button id="repeatBtn" type="button">Repeat Last</button>
+  </div>
+
+  <img id="cam" src="" alt="camera frame" crossorigin="anonymous" />
+  <div id="label">Loading model…</div>
+  <div id="prob"></div>
+  <div id="voiceStatus">Voice: checking browser support…</div>
+
+  <script>
+    const ESP32_IP = "192.168.4.1";
+    const CAMERA_URL = `http://${ESP32_IP}/capture`;
+
+    const MODEL_URL = "./model.json?v=jGej8gEw6";
+    const META_URL  = "./metadata.json?v=jGej8gEw6";
+
+    const MIN_CONFIDENCE_TO_SPEAK = 0.70;
+    const SPEAK_COOLDOWN_MS = 1000;
+
+    // Optional offline MP3 map (keys = lowercase class names)
+    const AUDIO_FILES = {
+      // "aztec": "./audio/aztec.mp3",
+      // "tiki": "./audio/tiki.mp3",
+    };
+
+    let model = null;
+    let voiceEnabled = false;
+    let lastSpokenLabel = "";
+    let lastSpokenAt = 0;
+    let lastAnnouncement = "";
+    let lastClassName = "";
+    let fallbackAudio = null;
+
+    const hasSpeech =
+      typeof window !== "undefined" &&
+      "speechSynthesis" in window &&
+      typeof window.SpeechSynthesisUtterance !== "undefined";
+
+    function setText(label, prob = "") {
+      document.getElementById("label").innerText = label;
+      document.getElementById("prob").innerText = prob;
+    }
+
+    function setVoiceStatus(msg) {
+      document.getElementById("voiceStatus").innerText = msg;
+    }
+
+    function pickVoice() {
+      if (!hasSpeech) return null;
+      const voices = window.speechSynthesis.getVoices() || [];
+      return (
+        voices.find(v => v.lang && v.lang.toLowerCase().startsWith("en")) ||
+        voices[0] ||
+        null
+      );
+    }
+
+    function refreshVoiceStatus() {
+      if (!hasSpeech) {
+        setVoiceStatus("Voice: speechSynthesis not supported here (will try ./audio/*.mp3 fallback)");
+        return;
+      }
+      const count = (window.speechSynthesis.getVoices() || []).length;
+      setVoiceStatus(`Voice: ready (${count} browser voice${count === 1 ? "" : "s"} detected)`);
+    }
+
+    if (hasSpeech && "onvoiceschanged" in window.speechSynthesis) {
+      window.speechSynthesis.onvoiceschanged = refreshVoiceStatus;
+    }
+    refreshVoiceStatus();
+
+    function playFallbackAudio(className) {
+      const key = (className || "").trim().toLowerCase();
+      const src = AUDIO_FILES[key] || (key ? `./audio/${key.replace(/[^a-z0-9]+/g, "_")}.mp3` : "");
+      if (!src) return false;
+
+      try {
+        if (fallbackAudio) fallbackAudio.pause();
+        fallbackAudio = new Audio(src);
+        fallbackAudio.play().catch(() => {});
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function speakText(text, force = false, className = "") {
+      if (!voiceEnabled && !force) return;
+      lastAnnouncement = text;
+
+      if (!hasSpeech) {
+        const played = playFallbackAudio(className || lastClassName);
+        setVoiceStatus(played ? "Voice: playing audio clip fallback" : "Voice: unsupported in this browser");
+        return;
+      }
+
+      try {
+        const synth = window.speechSynthesis;
+        if (synth.paused) synth.resume();
+        if (force) synth.cancel();
+
+        const utterance = new window.SpeechSynthesisUtterance(text);
+        const voice = pickVoice();
+        if (voice) utterance.voice = voice;
+        utterance.lang = voice ? voice.lang : "en-US";
+        utterance.rate = 1.0;
+
+        utterance.onstart = () => setVoiceStatus("Voice: speaking…");
+        utterance.onend = () => refreshVoiceStatus();
+        utterance.onerror = (e) => {
+          const played = playFallbackAudio(className || lastClassName);
+          setVoiceStatus(
+            played
+              ? "Voice: TTS error, played audio fallback"
+              : `Voice: TTS error (${e.error || "unknown"})`
+          );
+        };
+
+        synth.speak(utterance);
+      } catch (err) {
+        const played = playFallbackAudio(className || lastClassName);
+        setVoiceStatus(played ? "Voice: played audio fallback" : `Voice: error (${err.message})`);
+      }
+    }
+
+    function maybeSpeakPrediction(className, probability) {
+      const now = Date.now();
+      const confidencePct = Math.round(probability * 100);
+      const labelChanged = className !== lastSpokenLabel;
+      const cooldownElapsed = (now - lastSpokenAt) >= SPEAK_COOLDOWN_MS;
+
+      if (probability < MIN_CONFIDENCE_TO_SPEAK) return;
+      if (!labelChanged && !cooldownElapsed) return;
+
+      lastSpokenLabel = className;
+      lastClassName = className;
+      lastSpokenAt = now;
+      speakText(`${className}, ${confidencePct} percent confidence`, false, className);
+    }
+
+    document.getElementById("voiceBtn").addEventListener("click", () => {
+      voiceEnabled = !voiceEnabled;
+      document.getElementById("voiceBtn").innerText = voiceEnabled ? "Voice: ON" : "Enable Voice";
+      if (voiceEnabled) {
+        lastSpokenAt = 0;
+        speakText("Voice enabled", true);
+      } else if (hasSpeech) {
+        window.speechSynthesis.cancel();
+        refreshVoiceStatus();
+      }
+    });
+
+    document.getElementById("testBtn").addEventListener("click", () => {
+      speakText("Testing voice", true);
+    });
+
+    document.getElementById("repeatBtn").addEventListener("click", () => {
+      if (lastAnnouncement) speakText(lastAnnouncement, true, lastClassName);
+    });
+
+    async function loadModel() {
+      try {
+        setText("Loading model…");
+        model = await tmImage.load(MODEL_URL, META_URL);
+        setText("Model loaded. Getting camera image…");
+        startLoop();
+      } catch (e) {
+        console.error(e);
+        setText("Model failed to load", "Check Console for details");
+      }
+    }
+
+    function getFreshFrame(imgEl) {
+      return new Promise((resolve, reject) => {
+        imgEl.onload = () => resolve(true);
+        imgEl.onerror = () => reject(new Error("Camera image failed to load"));
+        imgEl.src = CAMERA_URL + "?t=" + Date.now();
+      });
+    }
+
+    async function predict(imgEl) {
+      const preds = await model.predict(imgEl);
+      let best = preds[0];
+      for (const p of preds) if (p.probability > best.probability) best = p;
+
+      lastClassName = best.className;
+      setText(
+        "AI Analysis: " + best.className,
+        "Confidence: " + (best.probability * 100).toFixed(1) + "%"
+      );
+      maybeSpeakPrediction(best.className, best.probability);
+    }
+
+    function startLoop() {
+      const imgEl = document.getElementById("cam");
+      setInterval(async () => {
+        if (!model) return;
+        try {
+          await getFreshFrame(imgEl);
+          await predict(imgEl);
+        } catch (e) {
+          console.error(e);
+          setText("Camera not reachable", "Are you connected to SmartGlassesCam?");
+        }
+      }, 1000);
+    }
+
+    loadModel();
+  </script>
+</body>
+</html>
